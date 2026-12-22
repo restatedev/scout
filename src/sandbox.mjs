@@ -97,8 +97,8 @@ function resolveSandboxToolPaths(opts) {
     protectedPaths: Array.from(new Set(protectedPaths))
   };
 }
-function harnessWritablePaths(home) {
-  return [
+function harnessWritablePaths(home, hostEnv) {
+  const paths = [
     join(home, ".claude"),
     join(home, ".claude.json"),
     join(home, ".codex"),
@@ -108,6 +108,13 @@ function harnessWritablePaths(home) {
     join(home, ".cache"),
     join(home, "Library", "Caches")
   ];
+  if (hostEnv?.CLAUDE_CONFIG_DIR) {
+    paths.push(expandHome(hostEnv.CLAUDE_CONFIG_DIR, home));
+  }
+  if (hostEnv?.PI_CODING_AGENT_DIR) {
+    paths.push(expandHome(hostEnv.PI_CODING_AGENT_DIR, home));
+  }
+  return Array.from(new Set(paths));
 }
 function defaultProtectedWriteDirs(home) {
   return [
@@ -155,6 +162,9 @@ function uniqueRealVariants(paths) {
   }
   return Array.from(out);
 }
+function sbplRegexEscape(p) {
+  return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/"/g, '\\"');
+}
 function buildSeatbeltProfile(spec, home = homedir()) {
   const lines = [
     "(version 1)",
@@ -172,7 +182,7 @@ function buildSeatbeltProfile(spec, home = homedir()) {
     "/tmp",
     "/private/tmp",
     "/dev",
-    ...harnessWritablePaths(home),
+    ...harnessWritablePaths(home, spec.hostEnv),
     ...allowWrite
   ]);
   lines.push("");
@@ -180,6 +190,9 @@ function buildSeatbeltProfile(spec, home = homedir()) {
   lines.push("(deny file-write*)");
   for (const dir of writableDirs) {
     lines.push(`(allow file-write* ${sbplPathMatchers(dir)})`);
+  }
+  for (const homeVariant of uniqueRealVariants([home])) {
+    lines.push(`(allow file-write* (regex #"^${sbplRegexEscape(homeVariant)}/\\.claude\\.json(\\..+)?$"))`);
   }
   const protectedPaths = uniqueRealVariants([
     ...spec.deniedPaths,
@@ -217,7 +230,7 @@ function buildBwrapArgs(spec, command) {
   args.push("--tmpfs", "/tmp");
   const home = spec.home ?? homedir();
   const writableRoots = [];
-  for (const p of harnessWritablePaths(home)) {
+  for (const p of harnessWritablePaths(home, spec.hostEnv)) {
     if (!existsSync(p)) continue;
     args.push("--bind", p, p);
     writableRoots.push(p);
@@ -414,6 +427,23 @@ function preflightHarnessGuards(command, opts) {
     }
     if (typeof localSettings?.sandbox?.enabled === "boolean") {
       sandboxEnabled = localSettings.sandbox.enabled;
+    }
+    for (let i = 1; i < command.length; i++) {
+      const arg = command[i];
+      if (arg === "--settings" || arg.startsWith("--settings=")) {
+        const raw = arg === "--settings" ? command[++i] : arg.slice("--settings=".length);
+        let parsed = null;
+        if (raw) {
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parsed = readJsonQuiet(raw);
+          }
+        }
+        if (typeof parsed?.sandbox?.enabled === "boolean") {
+          sandboxEnabled = parsed.sandbox.enabled;
+        }
+      }
     }
     const bypass = command.includes("--dangerously-skip-permissions");
     results.push({
@@ -612,9 +642,12 @@ function buildChildEnv(hostEnv, sessionDir, opts) {
       else droppedSecretVars.push(k);
     }
   }
-  const home = opts.home ?? homedir();
-  childEnv.PI_CODING_AGENT_DIR = hostEnv.PI_CODING_AGENT_DIR ? resolve(hostEnv.PI_CODING_AGENT_DIR) : join(home, ".pi", "agent");
-  childEnv.CLAUDE_CONFIG_DIR = hostEnv.CLAUDE_CONFIG_DIR ? resolve(hostEnv.CLAUDE_CONFIG_DIR) : join(home, ".claude");
+  if (hostEnv.PI_CODING_AGENT_DIR) {
+    childEnv.PI_CODING_AGENT_DIR = resolve(hostEnv.PI_CODING_AGENT_DIR);
+  }
+  if (hostEnv.CLAUDE_CONFIG_DIR) {
+    childEnv.CLAUDE_CONFIG_DIR = resolve(hostEnv.CLAUDE_CONFIG_DIR);
+  }
   childEnv.RESTATE_SCOUT_SESSION = join(sessionDir, "session.json");
   childEnv.RESTATE_SCOUT_CONTEXT = join(sessionDir, "context.md");
   if (opts.restateEnabled) {
@@ -742,6 +775,15 @@ function adaptHarnessCommand(command, opts) {
     return { command: [command[0], ...injected, ...rest], notes };
   }
   if (bin === "claude" && (!first || !CLAUDE_NON_AGENT_SUBCOMMANDS.has(first))) {
+    if (opts.adaptHarness && opts.sandboxMode === "seatbelt") {
+      const hasSettings = rest.some((a) => a === "--settings" || a.startsWith("--settings="));
+      if (!hasSettings) {
+        injected.push("--settings", '{"sandbox":{"enabled":false}}');
+        notes.push(
+          "passed `--settings '{\"sandbox\":{\"enabled\":false}}'` to claude (macOS disallows nested Seatbelt; outer sandbox protects host credentials)"
+        );
+      }
+    }
     if (opts.injectContext && opts.contextText) {
       injected.push("--append-system-prompt", opts.contextText);
       notes.push("injected session context into claude (--append-system-prompt)");

@@ -373,7 +373,13 @@ test("context injection adapts pi, claude, and codex cleanly and preflight check
     injectContext: true,
     contextText: "# briefing"
   });
-  assert.deepEqual(claudeAdapted.command, ["claude", "--append-system-prompt", "# briefing"]);
+  assert.deepEqual(claudeAdapted.command, [
+    "claude",
+    "--settings",
+    '{"sandbox":{"enabled":false}}',
+    "--append-system-prompt",
+    "# briefing"
+  ]);
   const codexAdapted = adaptHarnessCommand(["codex", "investigate"], {
     sandboxMode: "seatbelt",
     adaptHarness: true,
@@ -1173,7 +1179,45 @@ test("preflightHarnessGuards detects CLI overrides that disable agy or claude sa
       { hasRestate: true, hasAws: false, hostEnv: {}, cwd: tmp, home: tmp }
     );
     assert.equal(claudeBypass.every((c) => c.ok), false);
+
+    const claudeDisabledSettings = preflightHarnessGuards(
+      ["claude", "--settings", '{"sandbox":{"enabled":false}}'],
+      { hasRestate: true, hasAws: false, hostEnv: {}, cwd: tmp, home: tmp }
+    );
+    assert.equal(claudeDisabledSettings.every((c) => c.ok), false);
+
+    const claudeSeatbelt = adaptHarnessCommand(["claude", "-p", "hi"], {
+      sandboxMode: "seatbelt",
+      adaptHarness: true,
+      injectContext: true,
+      contextText: "ctx"
+    });
+    assert.ok(claudeSeatbelt.command.includes("--settings"));
+    assert.ok(claudeSeatbelt.command.includes('{"sandbox":{"enabled":false}}'));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("buildChildEnv preserves unset CLAUDE_CONFIG_DIR and PI_CODING_AGENT_DIR so keychain lookup works", () => {
+  const unset = buildChildEnv({ PATH: "/usr/bin" }, "/tmp/session", {
+    restateEnabled: false,
+    awsEnabled: false
+  });
+  assert.equal(unset.env.CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(unset.env.PI_CODING_AGENT_DIR, undefined);
+
+  const custom = buildChildEnv(
+    { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: "/custom/claude", PI_CODING_AGENT_DIR: "/custom/pi" },
+    "/tmp/session",
+    { restateEnabled: false, awsEnabled: false }
+  );
+  assert.equal(custom.env.CLAUDE_CONFIG_DIR, "/custom/claude");
+  assert.equal(custom.env.PI_CODING_AGENT_DIR, "/custom/pi");
+
+  const sbpl = buildSeatbeltProfile(
+    { mode: "seatbelt", sessionDir: "/tmp/session", cwd: "/tmp/cwd", deniedPaths: [] },
+    "/Users/example"
+  );
+  assert.match(sbpl, /\\\.claude\\\.json\(\\\.\.\+\)\?\$/);
 });

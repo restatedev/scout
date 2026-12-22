@@ -396,7 +396,8 @@ async function main() {
       strictWrites: opts.strictWrites,
       allowWrite: opts.allowWrite,
       readonlyCwd: opts.readonlyCwd,
-      protectedPaths: toolPaths.protectedPaths
+      protectedPaths: toolPaths.protectedPaths,
+      hostEnv
     };
     const cmd = opts.command.length > 0 ? opts.command : ["<harness>"];
     process.stdout.write(`Sandbox mode: ${mode}
@@ -651,7 +652,8 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
         strictWrites: opts.strictWrites,
         allowWrite: opts.allowWrite,
         readonlyCwd: opts.readonlyCwd,
-        protectedPaths: toolPaths.protectedPaths
+        protectedPaths: toolPaths.protectedPaths,
+        hostEnv
       },
       adapted.command
     );
