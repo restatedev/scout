@@ -1,13 +1,15 @@
-# @restatedev/scout
+# Restate Scout (`@restatedev/scout`)
 
 `restate-scout` is a harness-agnostic wrapper that launches any AI coding or operations agent
-(`pi`, `claude`, `codex`, `agy`, or a plain shell) against a Restate Cloud environment with
+(`claude`, `codex`, `pi`, `agy`, or a plain shell) against a Restate Cloud environment with
 **only a short-lived `environment:read` Scoped Access Token (SAT)**—and optionally scoped
 temporary AWS credentials—inside an OS sandbox (or a verified harness sandbox) that blocks
 access to the host's ambient credentials.
 
-It is published as `@restatedev/scout` with zero dependencies and runs on Node.js 20.11+ with no
-build step. It ships two binaries: `restate-scout` and the shorter alias `scout`.
+It has zero npm dependencies and runs directly on Node.js 20.11+ with no build step, so you can
+run it straight from GitHub via `npx github:restatedev/scout`. It exposes two binaries:
+`restate-scout` and the shorter alias `scout`. (npm and Homebrew distribution are planned once
+naming and UX settle.)
 
 ## Requirements
 
@@ -19,41 +21,59 @@ build step. It ships two binaries: `restate-scout` and the shorter alias `scout`
 
 ## Quickstart
 
+Start a read-only incident triage session with a prompt (Scout mints a short-lived
+`environment:read` Restate token, optionally narrows your AWS session in-place via
+`sts:GetScopedCredentials`, injects environment context, and blocks host credential stores):
+
 ```bash
-# Run directly with npx (or install globally / as a dev dependency)
-npx @restatedev/scout --env prod -- pi
-npx @restatedev/scout --env prod -- claude
-npx @restatedev/scout --env prod -- codex
-npx @restatedev/scout --env prod -- agy
-npx @restatedev/scout --env prod -- zsh
+# Interactive Claude Code session with Restate Cloud + read-only AWS access
+npx github:restatedev/scout --env prod --aws-profile prod --aws-readonly-policy -- \
+  claude "Diagnose why order checkout is failing and propose any commands I should run"
+
+# Non-interactive one-shot triage report
+npx github:restatedev/scout --env prod --aws-profile prod --aws-readonly-policy -- \
+  claude -p "Diagnose why order checkout is failing"
+```
+
+### More examples
+
+```bash
+# Launch any harness against a Restate Cloud environment (Restate-only)
+npx github:restatedev/scout --env prod -- claude
+npx github:restatedev/scout --env prod -- codex
+npx github:restatedev/scout --env prod -- pi
+npx github:restatedev/scout --env prod -- agy
+npx github:restatedev/scout --env prod -- zsh
 
 # Give the agent an existing AWS profile's temporary session as-is (no narrowing)
-npx @restatedev/scout --env prod --aws-profile dev-ro -- pi --no-extensions
+npx github:restatedev/scout --env prod --aws-profile dev-ro -- pi --no-extensions
 
 # Narrow an existing AWS profile in-place via sts:GetScopedCredentials (no extra IAM role needed)
-npx @restatedev/scout --env prod --aws-profile dev --aws-readonly-policy -- pi --no-extensions
-npx @restatedev/scout --env prod --aws-profile dev --aws-policy ./my-policy.json -- claude
+npx github:restatedev/scout --env prod --aws-profile dev --aws-readonly-policy -- pi --no-extensions
+npx github:restatedev/scout --env prod --aws-profile dev --aws-policy ./my-policy.json -- claude
 
 # Assume a separate IAM role (cross-account, managed policy ARN, or source identity)
-npx @restatedev/scout --no-restate \
+npx github:restatedev/scout --no-restate \
   --aws-role arn:aws:iam::123456789012:role/OpsReadOnly \
   --aws-policy session-policy.json \
   --aws-source-identity incident-42 \
   -- pi
 
 # Use pi's own pi-sandbox + pi-permission-system instead of outer macOS Seatbelt
-npx @restatedev/scout -p prod --sandbox harness -- pi
+npx github:restatedev/scout -p prod --sandbox harness -- pi
 
 # Write confinement defaults: allow cwd writes unless --readonly-cwd, or add explicit paths
-npx @restatedev/scout -p prod --readonly-cwd --allow-write ~/scratch -- pi
-npx @restatedev/scout -p prod --pass-env MY_NON_SECRET_SETTING -- pi
+npx github:restatedev/scout -p prod --readonly-cwd --allow-write ~/scratch -- pi
+npx github:restatedev/scout -p prod --pass-env MY_NON_SECRET_SETTING -- pi
 
 # Dry-run or inspect generated OS sandbox rules without calling STS
-npx @restatedev/scout -p prod --dry-run -- pi
-npx @restatedev/scout --print-sandbox
+npx github:restatedev/scout -p prod --dry-run -- pi
+npx github:restatedev/scout --print-sandbox
 ```
 
-From a checkout, use `./bin/restate-scout` in place of `npx @restatedev/scout`.
+From a local checkout, use `./bin/restate-scout` in place of `npx github:restatedev/scout`. You
+can also install globally with `npm i -g github:restatedev/scout` (giving you `restate-scout` and
+`scout`).
 
 ## How it works
 
