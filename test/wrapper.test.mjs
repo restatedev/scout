@@ -7,7 +7,9 @@ import { LocalCredd } from "../src/credd.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_READONLY_SESSION_POLICY, loadAwsPolicyOnce } from "../src/aws.mjs";
+import { validateGcpOptions } from "../src/gcp.mjs";
 import { computeNextRefreshDelayMs, RefreshManager } from "../src/refresh.mjs";
+import { resolveRestateScope } from "../src/restate.mjs";
 import {
   adaptHarnessCommand,
   buildBwrapArgs,
@@ -25,6 +27,7 @@ const BIN = join(ROOT, "bin", "restate-scout");
 const AWS_CREDS_CLIENT = join(ROOT, "bin", "restate-scout-aws-creds");
 const FAKE_RESTATE = join(ROOT, "test", "fake-restate.mjs");
 const FAKE_AWS = join(ROOT, "test", "fake-aws.mjs");
+const FAKE_GCLOUD = join(ROOT, "test", "fake-gcloud.mjs");
 
 async function canBindUnixSocket() {
   const dir = mkdtempSync(join(tmpdir(), "restate-scout-probe-"));
@@ -1220,4 +1223,143 @@ test("buildChildEnv preserves unset CLAUDE_CONFIG_DIR and PI_CODING_AGENT_DIR so
     "/Users/example"
   );
   assert.match(sbpl, /\\\.claude\\\.json\(\\\.\.\+\)\?\$/);
+});
+
+test("resolveRestateScope expands shorthands, repeatable/comma lists, and rejects unknown bare scopes", () => {
+  assert.deepEqual(resolveRestateScope([]), {
+    scope: "environment:read",
+    scopes: ["environment:read"],
+    isReadOnly: true,
+    hasAdmin: false,
+    hasInvoke: false
+  });
+  assert.deepEqual(resolveRestateScope(["rw"]), {
+    scope: "environment:read environment:invoke environment:operate environment:deploy",
+    scopes: ["environment:read", "environment:invoke", "environment:operate", "environment:deploy"],
+    isReadOnly: false,
+    hasAdmin: false,
+    hasInvoke: true
+  });
+  assert.deepEqual(resolveRestateScope(["all"]), {
+    scope: "environment:read environment:invoke environment:operate environment:deploy environment:admin",
+    scopes: [
+      "environment:read",
+      "environment:invoke",
+      "environment:operate",
+      "environment:deploy",
+      "environment:admin"
+    ],
+    isReadOnly: false,
+    hasAdmin: true,
+    hasInvoke: true
+  });
+  assert.deepEqual(resolveRestateScope(["read,operate", "deploy", "read"]).scopes, [
+    "environment:read",
+    "environment:operate",
+    "environment:deploy"
+  ]);
+  assert.deepEqual(resolveRestateScope(["custom:scope"]).scopes, ["custom:scope"]);
+  assert.throws(() => resolveRestateScope(["bogus"]), /unknown --scope/);
+});
+
+test("end-to-end --scope rw auto-enables ingress, uses scoped profile, and clears RESTATE_SCOUT_READONLY", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "restate-scout-scope-rw-"));
+  try {
+    const res = await execCmd(process.execPath, [
+      CLI,
+      "-p",
+      "prod",
+      "--scope",
+      "rw",
+      "--sandbox",
+      "none",
+      "--no-refresh",
+      "--no-ledger",
+      "--restate-bin",
+      FAKE_RESTATE,
+      "--",
+      process.execPath,
+      "-e",
+      `const fs=require("node:fs");console.log(JSON.stringify({profile:process.env.RESTATE_PROFILE,ro:process.env.RESTATE_SCOUT_READONLY,toml:fs.readFileSync(process.env.RESTATE_CLI_CONFIG_HOME+"/config.toml","utf8"),ctx:fs.readFileSync(process.env.RESTATE_SCOUT_CONTEXT,"utf8")}))`
+    ]);
+    assert.equal(res.code, 0, `stderr:\n${res.stderr}`);
+    assert.match(res.stderr, /WARNING : non-read-only scope requested/);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.profile, "scoped");
+    assert.equal(out.ro, undefined);
+    assert.match(out.toml, /\[scoped\]/);
+    assert.match(out.toml, /ingress_base_url = "https:\/\/01testenv1234567890\.env\.us\.restate\.cloud:8080\/"/);
+    assert.match(out.ctx, /non-read-only Restate scopes/);
+    assert.match(out.ctx, /`environment:admin` is not granted/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("end-to-end --gcp-impersonate mints token file, isolates gcloud config, scrubs host tokens, and cleans up", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "restate-scout-gcp-"));
+  const logFile = join(tmp, "gcloud.log");
+  const ledgerFile = join(tmp, "ledger.jsonl");
+  try {
+    assert.throws(
+      () => validateGcpOptions({ impersonateServiceAccount: "not-an-email", duration: "15m" }),
+      /expected a service account email/
+    );
+    const res = await execCmd(
+      process.execPath,
+      [
+        CLI,
+        "--no-restate",
+        "--gcp-impersonate",
+        "ops-ro@demo-gcp-proj.iam.gserviceaccount.com",
+        "--gcp-duration",
+        "20m",
+        "--sandbox",
+        "none",
+        "--no-refresh",
+        "--ledger",
+        ledgerFile,
+        "--gcloud-bin",
+        FAKE_GCLOUD,
+        "--",
+        process.execPath,
+        "-e",
+        `const fs=require("node:fs");const tokenPath=process.env.CLOUDSDK_AUTH_ACCESS_TOKEN_FILE;console.log(JSON.stringify({token:fs.readFileSync(tokenPath,"utf8").trim(),mode:fs.statSync(tokenPath).mode&0o777,gcloudConfig:process.env.CLOUDSDK_CONFIG,project:process.env.CLOUDSDK_CORE_PROJECT,googleProject:process.env.GOOGLE_CLOUD_PROJECT,hostToken:process.env.CLOUDSDK_AUTH_ACCESS_TOKEN,ctx:fs.readFileSync(process.env.RESTATE_SCOUT_CONTEXT,"utf8"),session:JSON.parse(fs.readFileSync(process.env.RESTATE_SCOUT_SESSION,"utf8"))}))`
+      ],
+      {
+        env: {
+          ...process.env,
+          FAKE_GCLOUD_LOG: logFile,
+          CLOUDSDK_AUTH_ACCESS_TOKEN: "host-leaked-gcp-token"
+        }
+      }
+    );
+    assert.equal(res.code, 0, `stderr:\n${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.token, "ya29.fake-token-for-ops-ro@demo-gcp-proj.iam.gserviceaccount.com");
+    assert.equal(out.mode, 0o600);
+    assert.equal(out.project, "demo-gcp-proj");
+    assert.equal(out.googleProject, "demo-gcp-proj");
+    assert.equal(out.hostToken, undefined);
+    assert.equal(existsSync(out.gcloudConfig), false, "temporary CLOUDSDK_CONFIG dir should be cleaned up on exit");
+    assert.equal(out.session.gcp.serviceAccount, "ops-ro@demo-gcp-proj.iam.gserviceaccount.com");
+    assert.equal(out.session.gcp.project, "demo-gcp-proj");
+    assert.match(out.ctx, /## GCP Access/);
+    assert.match(out.ctx, /ops-ro@demo-gcp-proj\.iam\.gserviceaccount\.com/);
+
+    const calls = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.includes("print-access-token") &&
+          c.includes("--impersonate-service-account=ops-ro@demo-gcp-proj.iam.gserviceaccount.com") &&
+          c.includes("--lifetime=1200s")
+      )
+    );
+    const ledger = JSON.parse(readFileSync(ledgerFile, "utf8").trim());
+    assert.equal(ledger.gcp.serviceAccount, "ops-ro@demo-gcp-proj.iam.gserviceaccount.com");
+    assert.equal(ledger.gcp.project, "demo-gcp-proj");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

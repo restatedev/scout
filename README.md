@@ -15,7 +15,7 @@ naming and UX settle.)
 
 - Node.js `>=20.11.0` (plain ESM, zero `npm install` or build step)
 - `restate` CLI 1.8.2+ (`restate cloud auth create-token`)
-- Optional: `aws` CLI v2 when using `--aws-role` or `--aws-profile`
+- Optional: `aws` CLI v2 when using `--aws-role` or `--aws-profile`; `gcloud` CLI when using `--gcp-impersonate`
 - Sandbox: macOS `sandbox-exec` (built in), Linux `bwrap`, or `--sandbox harness`
   (`pi-sandbox` / Claude Code sandbox)
 
@@ -44,6 +44,13 @@ npx github:restatedev/scout --env prod -- codex
 npx github:restatedev/scout --env prod -- pi
 npx github:restatedev/scout --env prod -- agy
 npx github:restatedev/scout --env prod -- zsh
+
+# Grant broader Restate Cloud scopes in dev/staging (shorthands: read, invoke, operate, deploy, admin, rw, dev, all)
+npx github:restatedev/scout --env dev --scope rw -- claude
+npx github:restatedev/scout --env dev --scope read,operate -- claude
+
+# Impersonate a read-only GCP service account (auto-refreshed short-lived access token)
+npx github:restatedev/scout --env prod --gcp-impersonate ops-ro@my-proj.iam.gserviceaccount.com -- claude
 
 # Give the agent an existing AWS profile's temporary session as-is (no narrowing)
 npx github:restatedev/scout --env prod --aws-profile dev-ro -- pi --no-extensions
@@ -98,6 +105,11 @@ can also install globally with `npm i -g github:restatedev/scout` (giving you `r
      context record the policy kind separately (`builtin-readonly`, `custom-inline`,
      `managed-arns`, or `none`) and only claim read-only when the built-in read-only policy was
      applied.
+   - **GCP (optional):** `--gcp-impersonate <service-account>` mints a short-lived impersonated
+     access token via `gcloud auth print-access-token --impersonate-service-account=...` on the
+     host, writes it atomically (`0600`) to `$SESSION_DIR/gcp/access_token`, exposes it via
+     `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` with an isolated credential-free `CLOUDSDK_CONFIG`, and
+     refreshes it in the background before expiry.
 2. **Automatic harness context and skill injection:**
    - Generates a concise non-secret `$SESSION_DIR/context.md` describing the active environment,
      read-only posture, host profile name for suggested mutations, and attached AWS role.

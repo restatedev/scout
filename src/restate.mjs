@@ -1,6 +1,67 @@
 import { join } from "node:path";
 import { atomicWriteFile, decodeJwtClaims, execCmd, tomlString } from "./util.mjs";
 const ENV_ID_RE = /^env_[0-9A-Za-z]+$/;
+const SCOPE_SHORTHANDS = {
+  read: ["environment:read"],
+  invoke: ["environment:invoke"],
+  operate: ["environment:operate"],
+  deploy: ["environment:deploy"],
+  admin: ["environment:admin"],
+  rw: ["environment:read", "environment:invoke", "environment:operate", "environment:deploy"],
+  dev: ["environment:read", "environment:invoke", "environment:operate", "environment:deploy"],
+  "read-write": ["environment:read", "environment:invoke", "environment:operate", "environment:deploy"],
+  all: ["environment:read", "environment:invoke", "environment:operate", "environment:deploy", "environment:admin"],
+  full: ["environment:read", "environment:invoke", "environment:operate", "environment:deploy", "environment:admin"]
+};
+function resolveRestateScope(rawInput) {
+  const rawList = Array.isArray(rawInput) ? rawInput : [rawInput];
+  const tokens = rawList
+    .flatMap((entry) => String(entry ?? "").split(/[\s,]+/))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    tokens.push("environment:read");
+  }
+  const expanded = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    const key = token.toLowerCase();
+    const mapped = SCOPE_SHORTHANDS[key];
+    if (mapped) {
+      for (const s of mapped) {
+        if (!seen.has(s)) {
+          seen.add(s);
+          expanded.push(s);
+        }
+      }
+      continue;
+    }
+    if (token.includes(":")) {
+      if (!seen.has(token)) {
+        seen.add(token);
+        expanded.push(token);
+      }
+      continue;
+    }
+    throw new Error(
+      `unknown --scope "${token}" (use read, invoke, operate, deploy, admin, rw, dev, all, full, or explicit environment:<scope>)`
+    );
+  }
+  return {
+    scope: expanded.join(" "),
+    scopes: expanded,
+    isReadOnly: expanded.length === 1 && expanded[0] === "environment:read",
+    hasAdmin: expanded.includes("environment:admin"),
+    hasInvoke: expanded.includes("environment:invoke")
+  };
+}
+function isReadOnlyRestateScope(scope) {
+  const parts = String(scope ?? "").trim().split(/\s+/).filter(Boolean);
+  return parts.length === 1 && parts[0] === "environment:read";
+}
+function agentProfileNameForScope(scope) {
+  return isReadOnlyRestateScope(scope) ? "readonly" : "scoped";
+}
 function extractEnvField(raw) {
   if (typeof raw === "string") {
     if (ENV_ID_RE.test(raw)) return { id: raw };
@@ -183,10 +244,10 @@ async function mintRestateSat(target, opts, hostEnv) {
   };
 }
 const AGENT_PROFILE_NAME = "readonly";
-function writeRestateSessionConfig(sessionDir, target, sat, includeIngress = false) {
+function writeRestateSessionConfig(sessionDir, target, sat, includeIngress = false, profileName = agentProfileNameForScope(sat.scope)) {
   const configPath = join(sessionDir, "restate", "config.toml");
   const lines = [
-    `[${AGENT_PROFILE_NAME}]`,
+    `[${profileName}]`,
     `admin_base_url = ${tomlString(target.adminUrl)}`
   ];
   if (includeIngress && target.ingressUrl) {
@@ -195,14 +256,17 @@ function writeRestateSessionConfig(sessionDir, target, sat, includeIngress = fal
   lines.push(`bearer_token = ${tomlString(sat.accessToken)}`);
   lines.push("");
   lines.push("[global]");
-  lines.push(`profile = ${tomlString(AGENT_PROFILE_NAME)}`);
+  lines.push(`profile = ${tomlString(profileName)}`);
   lines.push("");
   atomicWriteFile(configPath, lines.join("\n"), 384);
   return configPath;
 }
 export {
   AGENT_PROFILE_NAME,
+  agentProfileNameForScope,
+  isReadOnlyRestateScope,
   mintRestateSat,
+  resolveRestateScope,
   resolveRestateTarget,
   writeRestateSessionConfig
 };

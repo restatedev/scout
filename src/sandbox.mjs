@@ -83,15 +83,18 @@ function resolveBinOnPath(bin, hostEnv, cwd) {
 function resolveSandboxToolPaths(opts) {
   const restateBin = resolveBinOnPath(opts.restateBin, opts.hostEnv, opts.cwd);
   const awsBin = resolveBinOnPath(opts.awsBin, opts.hostEnv, opts.cwd);
+  const gcloudBin = resolveBinOnPath(opts.gcloudBin, opts.hostEnv, opts.cwd);
   const execPath = realpathOrResolved(opts.execPath ?? process.execPath);
   const packageRoot = realpathOrResolved(opts.packageRoot ?? ".");
   const protectedPaths = [packageRoot];
   if (restateBin) protectedPaths.push(restateBin, dirname(restateBin));
   if (awsBin) protectedPaths.push(awsBin, dirname(awsBin));
+  if (gcloudBin) protectedPaths.push(gcloudBin, dirname(gcloudBin));
   if (execPath) protectedPaths.push(execPath, dirname(execPath));
   return {
     restateBin,
     awsBin,
+    gcloudBin,
     execPath,
     packageRoot,
     protectedPaths: Array.from(new Set(protectedPaths))
@@ -134,6 +137,8 @@ function collectProtectedPaths(spec) {
     spec.resolvedRestateBin,
     spec.awsBin,
     spec.resolvedAwsBin,
+    spec.gcloudBin,
+    spec.resolvedGcloudBin,
     spec.execPath,
     process.execPath
   ]) {
@@ -245,6 +250,10 @@ function buildBwrapArgs(spec, command) {
     args.push("--bind", spec.cwd, spec.cwd);
     writableRoots.push(spec.cwd);
   }
+  if (spec.gcpConfigDir && existsSync(spec.gcpConfigDir)) {
+    args.push("--bind", spec.gcpConfigDir, spec.gcpConfigDir);
+    writableRoots.push(spec.gcpConfigDir);
+  }
   const writableVariants = uniqueRealVariants(writableRoots);
   const protectedCandidates = [
     ...collectProtectedPaths(spec),
@@ -342,6 +351,7 @@ const PI_GUARD_PACKAGES = {
 };
 const AWS_DIR_DENY_RE = /^(~|\*{1,2})\/\.aws(\/\*{1,2})?$/;
 const RESTATE_DIR_DENY_RE = /^(~|\*{1,2})\/\.config\/restate(\/\*{1,2})?$/;
+const GCLOUD_DIR_DENY_RE = /^(~|\*{1,2})\/\.config\/gcloud(\/\*{1,2})?$/;
 function readJsonQuiet(filePath) {
   try {
     return JSON.parse(readFileSync(filePath, "utf8"));
@@ -403,6 +413,12 @@ function preflightHarnessGuards(command, opts) {
       results.push({
         ok: hasDenyMatching(AWS_DIR_DENY_RE),
         detail: 'pi-permission-system denies ~/.aws (e.g. "~/.aws/**": "deny")'
+      });
+    }
+    if (opts.hasGcp) {
+      results.push({
+        ok: hasDenyMatching(GCLOUD_DIR_DENY_RE),
+        detail: 'pi-permission-system denies ~/.config/gcloud (e.g. "~/.config/gcloud/**": "deny")'
       });
     }
     results.push({
@@ -495,8 +511,10 @@ const SCRUB_ENV_EXACT = /* @__PURE__ */ new Set([
   "RESTATE_CLI_CONFIG",
   "RESTATE_CLI_CONFIG_HOME",
   "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_OAUTH_ACCESS_TOKEN",
   "CLOUDSDK_CONFIG",
-  "CLOUDSDK_AUTH_ACCESS_TOKEN"
+  "CLOUDSDK_AUTH_ACCESS_TOKEN",
+  "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"
 ]);
 const KEEP_AWS_ENV = /* @__PURE__ */ new Set(["AWS_CA_BUNDLE"]);
 const KEEP_LLM_PROVIDER_KEYS = /* @__PURE__ */ new Set([
@@ -565,7 +583,12 @@ const FORBIDDEN_PASS_ENV_EXACT = /* @__PURE__ */ new Set([
   "AWS_ROLE_SESSION_NAME",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-  "AWS_CONTAINER_AUTHORIZATION_TOKEN"
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_OAUTH_ACCESS_TOKEN",
+  "CLOUDSDK_CONFIG",
+  "CLOUDSDK_AUTH_ACCESS_TOKEN",
+  "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"
 ]);
 const SECRET_NAME_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|_KEY$)/i;
 const AWS_KEY_ID_VALUE_RE = /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/;
@@ -599,7 +622,7 @@ function hasForbiddenCredentialValue(value, name) {
 function isForbiddenPassEnvName(name) {
   if (FORBIDDEN_PASS_ENV_EXACT.has(name)) return true;
   const upper = name.toUpperCase();
-  return upper.startsWith("AWS_") && upper !== "AWS_CA_BUNDLE";
+  return (upper.startsWith("AWS_") && upper !== "AWS_CA_BUNDLE") || upper.startsWith("CLOUDSDK_");
 }
 function isAllowlistedEnvName(name) {
   return ALLOWED_ENV_EXACT.has(name) || name.startsWith("LC_") || KEEP_LLM_PROVIDER_KEYS.has(name);
@@ -614,7 +637,7 @@ function buildChildEnv(hostEnv, sessionDir, opts) {
     if (v === void 0) continue;
     const valueUnsafe = hasForbiddenCredentialValue(v, k);
     if (keepSecrets) {
-      if (SCRUB_ENV_EXACT.has(k) || k.startsWith("AWS_") && !KEEP_AWS_ENV.has(k) || valueUnsafe) {
+      if (SCRUB_ENV_EXACT.has(k) || k.startsWith("AWS_") && !KEEP_AWS_ENV.has(k) || k.startsWith("CLOUDSDK_") || valueUnsafe) {
         droppedCredVars.push(k);
         continue;
       }
@@ -652,8 +675,10 @@ function buildChildEnv(hostEnv, sessionDir, opts) {
   childEnv.RESTATE_SCOUT_CONTEXT = join(sessionDir, "context.md");
   if (opts.restateEnabled) {
     childEnv.RESTATE_CLI_CONFIG_HOME = join(sessionDir, "restate");
-    childEnv.RESTATE_PROFILE = AGENT_PROFILE_NAME;
-    childEnv.RESTATE_SCOUT_READONLY = "1";
+    childEnv.RESTATE_PROFILE = opts.restateProfileName ?? AGENT_PROFILE_NAME;
+    if (opts.restateReadOnly !== false) {
+      childEnv.RESTATE_SCOUT_READONLY = "1";
+    }
   }
   if (opts.awsEnabled) {
     childEnv.AWS_SHARED_CREDENTIALS_FILE = join(sessionDir, "aws", "credentials");
@@ -668,6 +693,20 @@ function buildChildEnv(hostEnv, sessionDir, opts) {
     if (opts.awsRegion) {
       childEnv.AWS_REGION = opts.awsRegion;
       childEnv.AWS_DEFAULT_REGION = opts.awsRegion;
+    }
+  }
+  if (opts.gcpEnabled) {
+    childEnv.CLOUDSDK_AUTH_ACCESS_TOKEN_FILE = join(sessionDir, "gcp", "access_token");
+    if (opts.gcpConfigDir) {
+      childEnv.CLOUDSDK_CONFIG = opts.gcpConfigDir;
+    }
+    childEnv.CLOUDSDK_CORE_DISABLE_PROMPTS = "1";
+    childEnv.CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK = "true";
+    childEnv.CLOUDSDK_CORE_DISABLE_USAGE_REPORTING = "true";
+    if (opts.gcpProject) {
+      childEnv.CLOUDSDK_CORE_PROJECT = opts.gcpProject;
+      childEnv.GOOGLE_CLOUD_PROJECT = opts.gcpProject;
+      childEnv.GCLOUD_PROJECT = opts.gcpProject;
     }
   }
   return { env: childEnv, droppedCredVars, droppedSecretVars };

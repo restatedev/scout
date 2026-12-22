@@ -12,9 +12,16 @@ import {
 } from "./aws.mjs";
 import { stageAgyContextDir, writeSessionContext } from "./context.mjs";
 import { LocalCredd } from "./credd.mjs";
+import {
+  impersonateGcpServiceAccount,
+  validateGcpOptions,
+  writeGcpAccessTokenFile
+} from "./gcp.mjs";
 import { RefreshManager } from "./refresh.mjs";
 import {
+  agentProfileNameForScope,
   mintRestateSat,
+  resolveRestateScope,
   resolveRestateTarget,
   writeRestateSessionConfig
 } from "./restate.mjs";
@@ -34,17 +41,16 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const AWS_CREDS_CLIENT = join(ROOT, "bin", "restate-scout-aws-creds");
 const SKILL_DIR = join(ROOT, "skill", "diagnosing-restate-cloud");
 const DEFAULT_LEDGER = join(homedir(), ".local", "share", "restate-scout", "ledger.jsonl");
-const HELP = `restate-scout (@restatedev/scout) \u2014 launch any AI harness with scoped Restate Cloud (+ optional AWS) access
+const HELP = `restate-scout (@restatedev/scout) \u2014 launch any AI harness with scoped Restate Cloud (+ optional AWS/GCP) access
 
 Usage:
   restate-scout [options] -- <harness> [harness-args...]
 
 Examples:
-  restate-scout --env prod -- pi
   restate-scout --env prod -- claude
-  restate-scout --env prod -- codex
-  restate-scout --env prod -- agy
-  restate-scout --env prod --aws-profile dev --aws-readonly-policy -- agy
+  restate-scout --env dev --scope rw -- claude
+  restate-scout --env prod --aws-profile dev --aws-readonly-policy -- claude
+  restate-scout --env prod --gcp-impersonate ops-ro@my-proj.iam.gserviceaccount.com -- claude
   restate-scout --no-restate --aws-role arn:aws:iam::123456789012:role/Infra --aws-policy pol.json -- pi
   restate-scout -p prod --sandbox harness -- pi
   restate-scout --print-sandbox
@@ -54,13 +60,17 @@ Restate options:
       --env <name|id>          Alias for -p (matches short env names or profile names)
       --env-id <env_...>       Override target environment ID
       --admin-url <url>        Override target admin API URL
-      --scope <scope>          STS scope to mint (default: environment:read)
+      --scope <scope>          STS scope(s) to mint, repeatable or comma/space-separated
+                               (default: read / environment:read). Shorthands:
+                                 read, invoke, operate, deploy, admin
+                                 rw | dev  -> read + invoke + operate + deploy (no admin)
+                                 all | full -> all scopes including environment:admin
       --duration <ttl>         SAT lifetime, e.g. 15m, 1h (default: 15m)
-      --no-restate             Skip Restate Cloud (AWS-only scoped session)
+      --no-restate             Skip Restate Cloud (AWS/GCP-only scoped session)
       --no-refresh             Do not refresh tokens in the background / on-demand
       --from-login             Force WorkOS login source (passes --from-login to restate CLI)
       --api-key-file <path>    Mint SAT from an environment API key file
-      --include-ingress        Also write ingress_base_url into the ephemeral profile
+      --include-ingress        Also write ingress_base_url (auto-enabled for invoke/rw/all)
 
 Optional scoped AWS access (served via in-process Unix socket credential_process):
       --aws-profile <name>     Export this profile's temporary session as-is (no narrowing).
@@ -77,6 +87,12 @@ Optional scoped AWS access (served via in-process Unix socket credential_process
       --aws-mfa-serial <arn>   Prompt on /dev/tty for MFA token code (with --aws-role)
       --aws-external-id <id>   ExternalId for sts assume-role
       --aws-duration <ttl>     Scoped/assumed AWS session duration (default: 15m)
+
+Optional scoped GCP access (short-lived impersonated service account token):
+      --gcp-impersonate <sa>   Impersonate a GCP service account via gcloud auth print-access-token
+                               (token written to read-only session file & auto-refreshed)
+      --gcp-project <id>       GCP project ID (auto-detected from host gcloud config if omitted)
+      --gcp-duration <ttl>     Impersonated token lifetime, 60s..12h (default: 15m)
 
 Sandbox, context & hygiene options:
       --sandbox <mode>         auto | os | seatbelt | bwrap | harness | none (default: auto)
@@ -101,12 +117,13 @@ Sandbox, context & hygiene options:
       --keep-session-dir       Keep ephemeral session dir after exit (for debugging)
       --restate-bin <path>     Path to restate CLI binary (default: $RESTATE_BIN or "restate")
       --aws-bin <path>         Path to aws CLI binary (default: $AWS_BIN or "aws")
+      --gcloud-bin <path>      Path to gcloud CLI binary (default: $GCLOUD_BIN or "gcloud")
   -h, --help                   Show this help
 `;
 function parseCliArgs(argv) {
   const opts = {
     noRestate: false,
-    scope: "environment:read",
+    scopes: [],
     duration: "15m",
     refresh: true,
     fromLogin: false,
@@ -115,6 +132,7 @@ function parseCliArgs(argv) {
     awsReadonlyPolicy: false,
     awsDuration: "15m",
     awsDurationExplicit: false,
+    gcpDuration: "15m",
     sandbox: "auto",
     strictWrites: false,
     allowWrite: [],
@@ -134,6 +152,7 @@ function parseCliArgs(argv) {
     keepSessionDir: false,
     restateBin: process.env.RESTATE_BIN ?? "restate",
     awsBin: process.env.AWS_BIN ?? "aws",
+    gcloudBin: process.env.GCLOUD_BIN ?? "gcloud",
     help: false,
     command: []
   };
@@ -170,7 +189,7 @@ function parseCliArgs(argv) {
         opts.adminUrl = needValue(arg);
         break;
       case "--scope":
-        opts.scope = needValue(arg);
+        opts.scopes.push(needValue(arg));
         break;
       case "--duration":
         opts.duration = needValue(arg);
@@ -224,6 +243,15 @@ function parseCliArgs(argv) {
       case "--aws-duration":
         opts.awsDuration = needValue(arg);
         opts.awsDurationExplicit = true;
+        break;
+      case "--gcp-impersonate":
+        opts.gcpImpersonate = needValue(arg);
+        break;
+      case "--gcp-project":
+        opts.gcpProject = needValue(arg);
+        break;
+      case "--gcp-duration":
+        opts.gcpDuration = needValue(arg);
         break;
       case "--sandbox": {
         const mode = needValue(arg);
@@ -289,6 +317,9 @@ function parseCliArgs(argv) {
       case "--aws-bin":
         opts.awsBin = needValue(arg);
         break;
+      case "--gcloud-bin":
+        opts.gcloudBin = needValue(arg);
+        break;
       default:
         throw new Error(`unknown option: ${arg}`);
     }
@@ -316,15 +347,20 @@ async function main() {
   const hostEnv = { ...process.env };
   const hasRestate = !opts.noRestate;
   const hasAws = Boolean(opts.awsRole || opts.awsProfile);
+  const hasGcp = Boolean(opts.gcpImpersonate);
+  const resolvedScope = hasRestate ? resolveRestateScope(opts.scopes) : null;
+  const effectiveIncludeIngress = Boolean(opts.includeIngress || resolvedScope?.hasInvoke);
   const deniedPaths = computeDeniedPaths(hostEnv, opts.denyRead, opts.allowRead);
   const toolPaths = resolveSandboxToolPaths({
     hostEnv,
     cwd,
     restateBin: opts.restateBin,
     awsBin: opts.awsBin,
+    gcloudBin: opts.gcloudBin,
     packageRoot: ROOT
   });
   let sessionDir;
+  let gcpConfigDir;
   let refreshManager;
   let credd;
   let child = null;
@@ -338,10 +374,18 @@ async function main() {
   };
   const cleanup = () => {
     stopBackgroundServices();
-    if (sessionDir && !opts.keepSessionDir) {
-      try {
-        rmSync(sessionDir, { recursive: true, force: true });
-      } catch {
+    if (!opts.keepSessionDir) {
+      if (sessionDir) {
+        try {
+          rmSync(sessionDir, { recursive: true, force: true });
+        } catch {
+        }
+      }
+      if (gcpConfigDir) {
+        try {
+          rmSync(gcpConfigDir, { recursive: true, force: true });
+        } catch {
+        }
       }
     }
   };
@@ -422,8 +466,8 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
     process.stderr.write("error: missing harness command. Pass `-- <command> [args...]` (or --help).\n");
     process.exit(2);
   }
-  if (!opts.check && !hasRestate && !hasAws) {
-    process.stderr.write("error: nothing to grant (--no-restate requires --aws-role or --aws-profile).\n");
+  if (!opts.check && !hasRestate && !hasAws && !hasGcp) {
+    process.stderr.write("error: nothing to grant (--no-restate requires --aws-role, --aws-profile, or --gcp-impersonate).\n");
     process.exit(2);
   }
   const awsOpts = hasAws ? {
@@ -446,10 +490,20 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
     validateAwsOptions(awsOpts);
     loadedAwsPolicy = loadAwsPolicyOnce(awsOpts);
   }
+  const gcpOpts = hasGcp ? {
+    gcloudBin: opts.gcloudBin,
+    impersonateServiceAccount: opts.gcpImpersonate,
+    project: opts.gcpProject,
+    duration: opts.gcpDuration
+  } : void 0;
+  if (gcpOpts) {
+    validateGcpOptions(gcpOpts);
+  }
   if (opts.check || opts.sandbox === "harness") {
     const checks = preflightHarnessGuards(opts.command, {
       hasRestate,
       hasAws,
+      hasGcp,
       hostEnv,
       cwd
     });
@@ -477,9 +531,9 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
   if (opts.dryRun) {
     process.stderr.write(`restate-scout: dry run (sandbox=${sandboxMode})
 `);
-    if (hasRestate) {
+    if (hasRestate && resolvedScope) {
       process.stderr.write(
-        `  restate: profile=${opts.profile ?? "(active)"} env=${opts.envId ?? "(from profile)"} scope=${opts.scope} duration=${opts.duration}
+        `  restate: profile=${opts.profile ?? "(active)"} env=${opts.envId ?? "(from profile)"} scope=${resolvedScope.scope} duration=${opts.duration}${effectiveIncludeIngress ? " ingress=enabled" : ""}
 `
       );
     }
@@ -502,20 +556,26 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
         );
       }
     }
+    if (gcpOpts) {
+      process.stderr.write(
+        `  gcp: impersonate ${gcpOpts.impersonateServiceAccount}${gcpOpts.project ? ` project=${gcpOpts.project}` : ""} duration=${gcpOpts.duration}
+`
+      );
+    }
     process.stderr.write(`  command: ${opts.command.join(" ")}
 `);
     process.exit(0);
   }
-  const mintOpts = hasRestate ? {
+  const mintOpts = hasRestate && resolvedScope ? {
     restateBin: opts.restateBin,
     profile: opts.profile,
     envId: opts.envId,
     adminUrl: opts.adminUrl,
-    scope: opts.scope,
+    scope: resolvedScope.scope,
     duration: opts.duration,
     fromLogin: opts.fromLogin,
     apiKeyFile: opts.apiKeyFile,
-    includeIngress: opts.includeIngress
+    includeIngress: effectiveIncludeIngress
   } : void 0;
   let target;
   let currentSat;
@@ -530,12 +590,24 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
     }
     currentAws = await acquireAwsSession(awsOpts, loadedAwsPolicy, hostEnv);
   }
+  let currentGcp;
+  if (gcpOpts) {
+    currentGcp = await impersonateGcpServiceAccount(gcpOpts, hostEnv);
+  }
   sessionDir = mkdtempSync(join(tmpdir(), "restate-scout-"));
+  if (currentGcp) {
+    gcpConfigDir = mkdtempSync(join(tmpdir(), "restate-scout-gcloud-"));
+  }
   const createdAt = (/* @__PURE__ */ new Date()).toISOString();
   refreshManager = new RefreshManager(sessionDir);
   try {
+    const restateProfileName = currentSat ? agentProfileNameForScope(currentSat.scope) : "readonly";
+    const restateReadOnly = currentSat ? restateProfileName === "readonly" : true;
     if (target && currentSat) {
-      writeRestateSessionConfig(sessionDir, target, currentSat, opts.includeIngress);
+      writeRestateSessionConfig(sessionDir, target, currentSat, effectiveIncludeIngress, restateProfileName);
+    }
+    if (currentGcp) {
+      writeGcpAccessTokenFile(sessionDir, currentGcp.accessToken);
     }
     const awsMethod = awsOpts ? resolveAwsGrantMethod(awsOpts) : void 0;
     const awsCanRefresh = Boolean(
@@ -577,6 +649,16 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
           expiresAt: new Date(currentAws.expiresAt * 1e3).toISOString(),
           autoRefresh: awsCanRefresh
         }
+      } : {},
+      ...currentGcp && gcpOpts ? {
+        gcp: {
+          method: currentGcp.method,
+          serviceAccount: currentGcp.serviceAccount,
+          project: currentGcp.project,
+          delivery: "access-token-file",
+          expiresAt: new Date(currentGcp.expiresAt * 1e3).toISOString(),
+          autoRefresh: opts.refresh
+        }
       } : {}
     });
     if (currentAws && awsOpts) {
@@ -604,7 +686,15 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
     writeSessionMetadata(sessionDir, buildMeta());
     const { contextPath, content: contextText } = writeSessionContext(sessionDir, {
       sandboxMode,
-      ...target && currentSat ? { restate: { target, sat: currentSat, autoRefresh: opts.refresh } } : {},
+      ...target && currentSat ? {
+        restate: {
+          target,
+          sat: currentSat,
+          autoRefresh: opts.refresh,
+          profileName: restateProfileName,
+          includeIngress: effectiveIncludeIngress
+        }
+      } : {},
       ...currentAws && awsOpts ? {
         aws: {
           creds: currentAws,
@@ -612,6 +702,12 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
           sourceProfile: awsOpts.sourceProfile,
           policyKind,
           autoRefresh: awsCanRefresh
+        }
+      } : {},
+      ...currentGcp ? {
+        gcp: {
+          creds: currentGcp,
+          autoRefresh: opts.refresh
         }
       } : {}
     });
@@ -628,9 +724,22 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
         initialExpiresAt: currentSat.expiresAt,
         refresh: async () => {
           currentSat = await mintRestateSat(activeTarget, activeMintOpts, hostEnv);
-          writeRestateSessionConfig(sessionDir, activeTarget, currentSat, opts.includeIngress);
+          writeRestateSessionConfig(sessionDir, activeTarget, currentSat, effectiveIncludeIngress, restateProfileName);
           writeSessionMetadata(sessionDir, buildMeta());
           return currentSat.expiresAt;
+        }
+      });
+    }
+    if (opts.refresh && gcpOpts && currentGcp) {
+      const activeGcpOpts = gcpOpts;
+      refreshManager.register({
+        name: "gcp-token",
+        initialExpiresAt: currentGcp.expiresAt,
+        refresh: async () => {
+          currentGcp = await impersonateGcpServiceAccount(activeGcpOpts, hostEnv);
+          writeGcpAccessTokenFile(sessionDir, currentGcp.accessToken);
+          writeSessionMetadata(sessionDir, buildMeta());
+          return currentGcp.expiresAt;
         }
       });
     }
@@ -653,6 +762,7 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
         allowWrite: opts.allowWrite,
         readonlyCwd: opts.readonlyCwd,
         protectedPaths: toolPaths.protectedPaths,
+        gcpConfigDir,
         hostEnv
       },
       adapted.command
@@ -662,9 +772,14 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
       sessionDir,
       {
         restateEnabled: Boolean(target && currentSat),
+        restateProfileName,
+        restateReadOnly,
         awsEnabled: Boolean(currentAws),
         awsRegion: currentAws?.region,
         creddSocketPath: credd?.socketPath,
+        gcpEnabled: Boolean(currentGcp),
+        gcpConfigDir,
+        gcpProject: currentGcp?.project,
         keepSecrets: opts.keepSecrets,
         passEnv: opts.passEnv
       }
@@ -692,6 +807,12 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
           policySha256: currentAws.policySha256 ?? null,
           policyKind,
           expiresAt: new Date(currentAws.expiresAt * 1e3).toISOString()
+        } : null,
+        gcp: currentGcp ? {
+          method: currentGcp.method,
+          serviceAccount: currentGcp.serviceAccount,
+          project: currentGcp.project ?? null,
+          expiresAt: new Date(currentGcp.expiresAt * 1e3).toISOString()
         } : null
       });
     }
@@ -703,8 +824,11 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
         `\u2502 Restate : ${target.envId}${target.envName ? ` (${target.envName})` : ""}  scope=${currentSat.scope}  ttl=${formatRemaining(currentSat.expiresAt)}${opts.refresh ? " (auto-refresh)" : ""}`
       );
       bannerLines.push(`\u2502 Admin   : ${target.adminUrl}`);
-      if (currentSat.scope !== "environment:read") {
-        bannerLines.push(`\u2502 WARNING : non-read-only scope requested (${currentSat.scope})`);
+      if (!restateReadOnly) {
+        const hasAdmin = currentSat.scope.split(/\s+/).includes("environment:admin");
+        bannerLines.push(
+          `\u2502 WARNING : non-read-only scope requested (${currentSat.scope})${hasAdmin ? " — includes environment:admin" : ""}`
+        );
       }
     }
     if (currentAws && awsOpts) {
@@ -717,6 +841,11 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
           `\u2502 WARNING : --aws-profile exported a broad/admin role with no narrowing; add --aws-readonly-policy or --aws-policy <file> to narrow via GetScopedCredentials`
         );
       }
+    }
+    if (currentGcp) {
+      bannerLines.push(
+        `\u2502 GCP     : ${currentGcp.serviceAccount}${currentGcp.project ? ` (project=${currentGcp.project})` : ""}  [impersonated SA]  ttl=${formatRemaining(currentGcp.expiresAt)} (token file${opts.refresh ? ", auto-refresh" : ""})`
+      );
     }
     if (droppedCredVars.length > 0) {
       bannerLines.push(`\u2502 Scrubbed: ${droppedCredVars.join(", ")}`);
