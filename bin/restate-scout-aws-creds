@@ -1,0 +1,40 @@
+#!/usr/bin/env node
+// AWS credential_process client for restate-scout's in-process Unix socket credd.
+// Relays { Version: 1, AccessKeyId, SecretAccessKey, SessionToken, Expiration } on stdout.
+import net from "node:net";
+
+const args = process.argv.slice(2);
+const idx = args.indexOf("--socket");
+const socketPath = (idx >= 0 ? args[idx + 1] : undefined) ?? process.env.RESTATE_SCOUT_CREDD_SOCKET;
+if (!socketPath) {
+  process.stderr.write("restate-scout-aws-creds: missing --socket <path>\n");
+  process.exit(1);
+}
+
+const chunks = [];
+const client = net.createConnection(socketPath);
+client.setTimeout(40_000, () => {
+  client.destroy(new Error("timed out waiting for credential broker"));
+});
+client.on("connect", () => {
+  client.end("aws\n");
+});
+client.on("data", (chunk) => chunks.push(chunk));
+client.on("error", (err) => {
+  process.stderr.write(`restate-scout-aws-creds: ${err.message}\n`);
+  process.exit(1);
+});
+client.on("end", () => {
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed.error) {
+      process.stderr.write(`restate-scout-aws-creds: ${parsed.error}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify(parsed) + "\n");
+  } catch (err) {
+    process.stderr.write(`restate-scout-aws-creds: invalid broker reply (${err.message})\n`);
+    process.exit(1);
+  }
+});

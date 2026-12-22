@@ -1,0 +1,40 @@
+{
+  "name": "@restatedev/scout",
+  "version": "0.1.0",
+  "description": "Launch AI coding and ops agents against Restate Cloud with short-lived read-only credentials and optional scoped AWS access inside an OS sandbox.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "bin": {
+    "restate-scout": "./bin/restate-scout",
+    "scout": "./bin/restate-scout"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skill/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test 'test/*.test.mjs'"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/restatedev/scout"
+  },
+  "homepage": "https://github.com/restatedev/scout",
+  "bugs": {
+    "url": "https://github.com/restatedev/scout/issues"
+  },
+  "keywords": [
+    "restate",
+    "cloud",
+    "agent",
+    "sandbox",
+    "credentials",
+    "aws"
+  ]
+}
