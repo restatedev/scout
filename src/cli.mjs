@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, constants as fsConstants, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,7 @@ import {
   buildChildEnv,
   buildSeatbeltProfile,
   computeDeniedPaths,
+  expandHome,
   preflightHarnessGuards,
   prepareSandboxLaunch,
   resolveSandboxMode,
@@ -60,17 +61,18 @@ Restate options:
       --env <name|id>          Alias for -p (matches short env names or profile names)
       --env-id <env_...>       Override target environment ID
       --admin-url <url>        Override target admin API URL
+      --ingress-url <url>      Override target ingress API URL (auto-enables ingress in profile)
       --scope <scope>          STS scope(s) to mint, repeatable or comma/space-separated
                                (default: read / environment:read). Shorthands:
                                  read, invoke, operate, deploy, admin
                                  rw | dev  -> read + invoke + operate + deploy (no admin)
                                  all | full -> all scopes including environment:admin
-      --duration <ttl>         SAT lifetime, e.g. 15m, 1h (default: 15m)
+      --duration <ttl>         SAT lifetime, e.g. 15m, 1h, 24h (default: 15m; API keys up to 24h)
       --no-restate             Skip Restate Cloud (AWS/GCP-only scoped session)
       --no-refresh             Do not refresh tokens in the background / on-demand
       --from-login             Force WorkOS login source (passes --from-login to restate CLI)
-      --api-key-file <path>    Mint SAT from an environment API key file
-      --include-ingress        Also write ingress_base_url (auto-enabled for invoke/rw/all)
+      --api-key-file <path>    Mint SAT from an environment API key file (auto-hidden from sandbox)
+      --include-ingress        Also write ingress_base_url (auto-enabled for invoke/rw/all/--ingress-url)
 
 Optional scoped AWS access (served via in-process Unix socket credential_process):
       --aws-profile <name>     Export this profile's temporary session as-is (no narrowing).
@@ -187,6 +189,9 @@ function parseCliArgs(argv) {
         break;
       case "--admin-url":
         opts.adminUrl = needValue(arg);
+        break;
+      case "--ingress-url":
+        opts.ingressUrl = needValue(arg);
         break;
       case "--scope":
         opts.scopes.push(needValue(arg));
@@ -348,9 +353,23 @@ async function main() {
   const hasRestate = !opts.noRestate;
   const hasAws = Boolean(opts.awsRole || opts.awsProfile);
   const hasGcp = Boolean(opts.gcpImpersonate);
+  if (opts.apiKeyFile === "-") {
+    throw new Error(
+      "--api-key-file '-' (stdin) is not supported; pass a key file path or set $RESTATE_API_KEY in the host environment"
+    );
+  }
+  const resolvedApiKeyFile = opts.apiKeyFile ? expandHome(opts.apiKeyFile) : void 0;
   const resolvedScope = hasRestate ? resolveRestateScope(opts.scopes) : null;
-  const effectiveIncludeIngress = Boolean(opts.includeIngress || resolvedScope?.hasInvoke);
-  const deniedPaths = computeDeniedPaths(hostEnv, opts.denyRead, opts.allowRead);
+  const effectiveIncludeIngress = Boolean(opts.includeIngress || opts.ingressUrl || resolvedScope?.hasInvoke);
+  const deniedPathsSet = new Set(computeDeniedPaths(hostEnv, opts.denyRead, opts.allowRead));
+  if (resolvedApiKeyFile) {
+    deniedPathsSet.add(resolvedApiKeyFile);
+    try {
+      deniedPathsSet.add(realpathSync(resolvedApiKeyFile));
+    } catch {
+    }
+  }
+  const deniedPaths = Array.from(deniedPathsSet);
   const toolPaths = resolveSandboxToolPaths({
     hostEnv,
     cwd,
@@ -571,10 +590,11 @@ bwrap ${buildBwrapArgs(spec, cmd).join(" ")}
     profile: opts.profile,
     envId: opts.envId,
     adminUrl: opts.adminUrl,
+    ingressUrl: opts.ingressUrl,
     scope: resolvedScope.scope,
     duration: opts.duration,
     fromLogin: opts.fromLogin,
-    apiKeyFile: opts.apiKeyFile,
+    apiKeyFile: resolvedApiKeyFile,
     includeIngress: effectiveIncludeIngress
   } : void 0;
   let target;

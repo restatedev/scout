@@ -49,6 +49,15 @@ npx github:restatedev/scout --env prod -- zsh
 npx github:restatedev/scout --env dev --scope rw -- claude
 npx github:restatedev/scout --env dev --scope read,operate -- claude
 
+# Unattended / headless run using an environment API key (SATs up to 24h; key file is hidden from the sandbox)
+npx github:restatedev/scout \
+  --api-key-file ./restate.key \
+  --env-id env_... \
+  --admin-url https://....env.eu.restate.cloud:9070 \
+  --ingress-url https://....env.eu.restate.cloud:8080 \
+  --scope rw --duration 8h \
+  -- claude -p "Check service health and report any failing invocations"
+
 # Impersonate a read-only GCP service account (auto-refreshed short-lived access token)
 npx github:restatedev/scout --env prod --gcp-impersonate ops-ro@my-proj.iam.gserviceaccount.com -- claude
 

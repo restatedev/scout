@@ -1363,3 +1363,107 @@ test("end-to-end --gcp-impersonate mints token file, isolates gcloud config, scr
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("headless --api-key-file + --ingress-url mints SAT without a profile and rejects stdin '-'", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "restate-scout-apikey-headless-"));
+  const keyFile = join(tmp, "restate.key");
+  writeFileSync(keyFile, "key_demo123456.supersecretvalue1234567890\n", { mode: 0o600 });
+  try {
+    const stdinErr = await execCmd(process.execPath, [
+      CLI,
+      "--api-key-file",
+      "-",
+      "--env-id",
+      "env_01testenv1234567890",
+      "--admin-url",
+      "https://01testenv1234567890.env.us.restate.cloud:9070/",
+      "--sandbox",
+      "none",
+      "--",
+      "true"
+    ]);
+    assert.notEqual(stdinErr.code, 0);
+    assert.match(stdinErr.stderr, /stdin.*not supported/i);
+
+    const res = await execCmd(process.execPath, [
+      CLI,
+      "--api-key-file",
+      keyFile,
+      "--env-id",
+      "env_01testenv1234567890",
+      "--admin-url",
+      "https://01testenv1234567890.env.us.restate.cloud:9070/",
+      "--ingress-url",
+      "https://01testenv1234567890.env.us.restate.cloud:8080/",
+      "--duration",
+      "8h",
+      "--sandbox",
+      "none",
+      "--no-refresh",
+      "--no-ledger",
+      "--restate-bin",
+      FAKE_RESTATE,
+      "--",
+      process.execPath,
+      "-e",
+      `const fs=require("node:fs");console.log(fs.readFileSync(process.env.RESTATE_CLI_CONFIG_HOME+"/config.toml","utf8"))`
+    ]);
+    assert.equal(res.code, 0, `stderr:\n${res.stderr}`);
+    assert.match(res.stdout, /admin_base_url = "https:\/\/01testenv1234567890\.env\.us\.restate\.cloud:9070\/"/);
+    assert.match(res.stdout, /ingress_base_url = "https:\/\/01testenv1234567890\.env\.us\.restate\.cloud:8080\/"/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("live macOS Seatbelt hides --api-key-file inside writable cwd while allowing other workspace writes", async (t) => {
+  if (platform() !== "darwin") {
+    t.skip("macOS Seatbelt test");
+    return;
+  }
+  const probe = await execCmd("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"]);
+  if (probe.code !== 0) {
+    t.skip("sandbox-exec unavailable in current environment");
+    return;
+  }
+  const tmp = mkdtempSync(join(tmpdir(), "restate-scout-apikey-sb-"));
+  const keyFile = join(tmp, "restate.key");
+  writeFileSync(keyFile, "key_demo123456.supersecretvalue1234567890\n", { mode: 0o600 });
+  try {
+    const res = await execCmd(
+      process.execPath,
+      [
+        CLI,
+        "--api-key-file",
+        "./restate.key",
+        "--env-id",
+        "env_01testenv1234567890",
+        "--admin-url",
+        "https://01testenv1234567890.env.us.restate.cloud:9070/",
+        "--sandbox",
+        "seatbelt",
+        "--no-refresh",
+        "--no-ledger",
+        "--restate-bin",
+        FAKE_RESTATE,
+        "--",
+        process.execPath,
+        "-e",
+        `const fs=require("node:fs");
+let readErr=null,writeErr=null;
+try { fs.readFileSync("./restate.key","utf8"); } catch (e) { readErr = e.code; }
+try { fs.writeFileSync("./restate.key","tampered"); } catch (e) { writeErr = e.code; }
+fs.writeFileSync("./other.txt","ok");
+console.log(JSON.stringify({ readErr, writeErr, other: fs.readFileSync("./other.txt","utf8") }));`
+      ],
+      { cwd: tmp }
+    );
+    assert.equal(res.code, 0, `stderr:\n${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.readErr, "EPERM");
+    assert.equal(out.writeErr, "EPERM");
+    assert.equal(out.other, "ok");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

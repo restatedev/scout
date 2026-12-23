@@ -132,7 +132,8 @@ async function resolveRestateTarget(opts, hostEnv) {
     return {
       profileName: opts.profile,
       envId: opts.envId,
-      adminUrl: opts.adminUrl
+      adminUrl: opts.adminUrl,
+      ingressUrl: opts.ingressUrl
     };
   }
   let effectiveProfile = opts.profile;
@@ -166,7 +167,7 @@ async function resolveRestateTarget(opts, hostEnv) {
   }
   const profile = parsed.profile ?? parsed;
   const adminUrl = opts.adminUrl ?? (typeof profile.admin_base_url === "string" ? profile.admin_base_url : void 0);
-  const ingressUrl = typeof profile.ingress_base_url === "string" ? profile.ingress_base_url : void 0;
+  const ingressUrl = opts.ingressUrl ?? (typeof profile.ingress_base_url === "string" ? profile.ingress_base_url : void 0);
   const profileName = effectiveProfile ?? (typeof profile.name === "string" ? profile.name : void 0);
   const envField = extractEnvField(profile.environment);
   const envId = opts.envId ?? envField.id ?? (typeof profile.environment_id === "string" ? profile.environment_id : void 0) ?? (adminUrl ? extractEnvIdFromAdminUrl(adminUrl) : void 0);
